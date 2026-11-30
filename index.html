@@ -1095,13 +1095,18 @@ async function garantirFirebase(){
   return firebaseDisponivel;
 }
 
+let leituraRemotaFalhou = false; // true quando a última leitura compartilhada NÃO conseguiu falar com o Firebase
 async function storageGet(key, shared){
-  if(shared) await garantirFirebase();
+  if(shared){
+    leituraRemotaFalhou = false;
+    await garantirFirebase();
+    if(!firebaseDisponivel) leituraRemotaFalhou = true;
+  }
   if(shared && firebaseDisponivel){
     try{
       const val = await window.__firestoreGet(key);
       if(val !== null && val !== undefined) return val;
-    }catch(e){ console.warn('Firestore get falhou:', e); }
+    }catch(e){ console.warn('Firestore get falhou:', e); leituraRemotaFalhou = true; }
   }
   if(TEM_STORAGE_REMOTA){
     try{
@@ -1360,6 +1365,7 @@ async function init(){
   await carregarObjetosRecebidos();
   await carregarStatusCaixa();
   await carregarDestinoRegras();
+  try{ await reconstruirCadastroDeRecebimentos(true); }catch(e){ console.warn('Recuperação automática do cadastro falhou:', e); }
   renderToggleCaixa();
   renderClienteSelect();
   renderSelectInstrucoesCaixas();
@@ -1480,11 +1486,21 @@ function atualizarPreviewObjeto(){
 }
 
 /* ================= CADASTRO (CLIENTES / SETORES) ================= */
+let cadastroSeguro = false; // só deixa gravar o cadastro depois de ter lido o cadastro real com sucesso
 async function carregarCadastro(){
   const raw = await storageGet('cadastro', true);
+  const falhou = leituraRemotaFalhou;
   if(raw){
-    try{ cadastro = JSON.parse(raw); return; }catch(e){}
+    try{ cadastro = JSON.parse(raw); cadastroSeguro = true; return; }
+    catch(e){ console.error('Cadastro corrompido, NÃO vou sobrescrever:', e); cadastroSeguro = false; return; }
   }
+  // Sem dado: se foi por falha de leitura (Firebase fora do ar / sem internet), NÃO grava o padrão por cima do cadastro real.
+  if(falhou){
+    console.warn('Leitura do cadastro falhou — mantendo bloqueio de gravação para não apagar os clientes.');
+    cadastroSeguro = false;
+    return;
+  }
+  // Primeira vez de verdade (documento realmente não existe): cria o cadastro padrão.
   cadastro = {
     'PMPE': [],
     'PCPE - DINTER 1': [],
@@ -1498,9 +1514,72 @@ async function carregarCadastro(){
     'APEJE': [],
     'SECRETARIA DE JUSTIÇA': []
   };
+  cadastroSeguro = true;
   await salvarCadastro();
 }
-async function salvarCadastro(){ await storageSet('cadastro', JSON.stringify(cadastro), true); }
+async function salvarCadastro(){
+  if(!cadastroSeguro){
+    // tenta ler de novo antes de desistir
+    const copia = JSON.parse(JSON.stringify(cadastro || {}));
+    await carregarCadastro();
+    if(cadastroSeguro){
+      // junta o que o usuário acabou de mexer com o que estava salvo
+      Object.keys(copia).forEach(c => {
+        if(!cadastro[c]) cadastro[c] = [];
+        (copia[c] || []).forEach(st => { if(!cadastro[c].includes(st)) cadastro[c].push(st); });
+      });
+    }else{
+      cadastro = copia;
+      alert('Não consegui ler o cadastro de clientes no servidor (sem conexão com o Firebase?). Para não apagar seus clientes, NÃO gravei nada agora. Verifique a internet e tente de novo.');
+      return;
+    }
+  }
+  await storageSet('cadastro', JSON.stringify(cadastro), true);
+}
+
+/* Reconstrói clientes/setores a partir dos Recebimentos já registrados (e dos objetos recebidos). Só ADICIONA, nunca remove. */
+function _normNome(x){ return String(x || '').trim().replace(/\s+/g,' ').toUpperCase(); }
+async function reconstruirCadastroDeRecebimentos(silencioso){
+  await carregarCadastro();
+  if(!cadastroSeguro){
+    if(!silencioso) alert('Não consegui ler o cadastro no servidor agora. Verifique a internet e tente de novo — não alterei nada.');
+    return { ok:false, novosClientes:0, novosSetores:0 };
+  }
+  await carregarRecebimentos();
+  await carregarObjetosRecebidos();
+  const pares = [];
+  (recebimentos || []).forEach(r => pares.push([r.cliente, r.setor]));
+  Object.keys(objetosRecebidos || {}).forEach(k => { const o = objetosRecebidos[k] || {}; pares.push([o.cliente, o.setor]); });
+
+  // índice dos clientes já cadastrados (ignora maiúscula/minúscula e espaços extras)
+  const indice = {};
+  Object.keys(cadastro).forEach(c => { indice[_normNome(c)] = c; });
+  let novosClientes = 0, novosSetores = 0;
+  pares.forEach(([cli, set]) => {
+    const cNorm = _normNome(cli);
+    if(!cNorm) return;
+    let chave = indice[cNorm];
+    if(!chave){ chave = cNorm; cadastro[chave] = []; indice[cNorm] = chave; novosClientes++; }
+    const setor = String(set || '').trim().replace(/\s+/g,' ');
+    if(!setor) return;
+    const jaTem = (cadastro[chave] || []).some(x => _normNome(x) === _normNome(setor));
+    if(!jaTem){ cadastro[chave].push(setor); novosSetores++; }
+  });
+  if(novosClientes || novosSetores){
+    await salvarCadastro();
+    renderClienteSelect(); renderSetorSelect();
+    renderClienteSelectRecebimento(); renderSetorSelectRecebimento();
+  }
+  return { ok:true, novosClientes, novosSetores };
+}
+async function recuperarClientesDosRecebimentos(){
+  const r = await reconstruirCadastroDeRecebimentos(false);
+  if(!r.ok) return;
+  alert(r.novosClientes || r.novosSetores
+    ? `Pronto! Cadastrei ${r.novosClientes} cliente(s) e ${r.novosSetores} setor(es) a partir dos recebimentos registrados.`
+    : 'Todos os clientes e setores dos recebimentos já estão cadastrados.');
+  abrirModalCadastro();
+}
 
 /* ---- Objeto interno (sigla + sequencial, sem código de barra) ---- */
 async function carregarContadoresObjetoInterno(){
@@ -1985,6 +2064,9 @@ async function abrirModalCadastro(foco){
           if(await adicionarClienteCadastro(inp.value)){ abrirModalCadastro(); }
         })();
       ">Adicionar</button>
+    </div>
+    <div style="margin-top:8px;">
+      <button class="btn secondary mini" onclick="recuperarClientesDosRecebimentos()">♻️ Recuperar clientes dos recebimentos registrados</button>
     </div>
     <div class="cadastro-lista">${listaHtml || '<div class="empty-state">Nenhum cliente cadastrado.</div>'}</div>
     <div class="modal-close"><button class="btn ghost" onclick="fecharModal()">Fechar</button></div>
