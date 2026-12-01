@@ -2005,6 +2005,166 @@ async function removerSetorCadastro(cliente, setor){
   abrirModalCadastro();
 }
 
+/* ================= EDITAR NOMES (CLIENTE / SETOR / TIPO DA GRD) COM PROPAGAÇÃO ================= */
+function normNomeEdicao(t){ return String(t || '').trim().replace(/\s+/g, ' '); }
+async function lerBaseSegura(key, padrao){
+  const raw = await storageGet(key, true);
+  if(leituraRemotaFalhou) return { falhou: true };
+  if(!raw) return { dados: padrao, existe: false };
+  try{ return { dados: JSON.parse(raw), existe: true }; }catch(e){ return { falhou: true }; }
+}
+async function executarRenomeacao(op){
+  // op: { kind:'cliente'|'setor'|'tipoGrd', de, para, cliente (só p/ setor) }
+  const { kind, de, para } = op;
+  const bH = await lerBaseSegura('historico', []);
+  const bR = await lerBaseSegura('recebimentos', []);
+  const bO = await lerBaseSegura('objetosRecebidos', {});
+  const bD = await lerBaseSegura('destino_regras', {});
+  const bT = await lerBaseSegura('tiposGrd', []);
+  if(bH.falhou || bR.falhou || bO.falhou || bD.falhou || bT.falhou){
+    alert('Não consegui ler todos os dados do servidor (sem conexão com o Firebase?). Para não bagunçar nada, NÃO alterei nada. Verifique a internet e tente de novo.');
+    return false;
+  }
+  await carregarCadastro();
+  if(kind !== 'tipoGrd' && !cadastroSeguro){
+    alert('Não consegui ler o cadastro de clientes no servidor. Nada foi alterado.');
+    return false;
+  }
+  const historicoN = Array.isArray(bH.dados) ? bH.dados : [];
+  const recebN = Array.isArray(bR.dados) ? bR.dados : [];
+  const objN = (bO.dados && typeof bO.dados === 'object') ? bO.dados : {};
+  const destN = (bD.dados && typeof bD.dados === 'object') ? bD.dados : {};
+  const tiposN = Array.isArray(bT.dados) && bT.dados.length ? bT.dados : tiposGrd.slice();
+
+  const casa = o => kind === 'cliente' ? o.cliente === de : (o.cliente === op.cliente && o.setor === de);
+  const aplica = o => { if(kind === 'cliente') o.cliente = para; else o.setor = para; };
+
+  let nGrd = 0, nItens = 0, nReceb = 0, nObj = 0;
+  if(kind === 'tipoGrd'){
+    historicoN.forEach(g => { if(g.tipoGrd === de) nGrd++; });
+  }else{
+    historicoN.forEach(g => { let t = false; (g.itens || []).forEach(it => { if(casa(it)){ nItens++; t = true; } }); if(t) nGrd++; });
+    recebN.forEach(r => { if(casa(r)) nReceb++; });
+    Object.keys(objN).forEach(k => { if(casa(objN[k] || {})) nObj++; });
+  }
+  const resumo = kind === 'tipoGrd'
+    ? `${nGrd} GRD(s) já lançada(s)`
+    : `${nGrd} GRD(s) (${nItens} item(ns)), ${nReceb} recebimento(s) e ${nObj} objeto(s) recebido(s)`;
+  const rotulo = kind === 'cliente' ? 'cliente' : kind === 'setor' ? 'setor' : 'tipo da GRD';
+  if(!confirm(`Renomear ${rotulo}:\n\n"${de}"  →  "${para}"\n\nVai atualizar o cadastro e também: ${resumo}.\n\nConfirmar?`)) return false;
+
+  ultimoErroSync = null; let erroSync = null; const chk = () => { if(ultimoErroSync) erroSync = ultimoErroSync; };
+  // 1) cadastro / lista de tipos
+  if(kind === 'cliente'){
+    const lista = cadastro[de] || [];
+    delete cadastro[de];
+    const dest = cadastro[para] || [];
+    lista.forEach(st => { if(!dest.includes(st)) dest.push(st); });
+    cadastro[para] = dest;
+    await salvarCadastro(); chk();
+  }else if(kind === 'setor'){
+    const arr = (cadastro[op.cliente] || []).filter(x => x !== de);
+    if(!arr.includes(para)) arr.push(para);
+    cadastro[op.cliente] = arr;
+    await salvarCadastro(); chk();
+  }else{
+    const nova = tiposN.filter(t => t !== de);
+    if(!nova.includes(para)) nova.push(para);
+    tiposGrd = nova;
+    await salvarTiposGrd(); chk();
+  }
+  // 2) dados já lançados
+  if(kind === 'tipoGrd'){
+    if(nGrd){ historicoN.forEach(g => { if(g.tipoGrd === de) g.tipoGrd = para; }); await storageSet('historico', JSON.stringify(historicoN), true); chk(); }
+  }else{
+    if(nGrd){ historicoN.forEach(g => (g.itens || []).forEach(it => { if(casa(it)) aplica(it); })); await storageSet('historico', JSON.stringify(historicoN), true); chk(); }
+    if(nReceb){ recebN.forEach(r => { if(casa(r)) aplica(r); }); await storageSet('recebimentos', JSON.stringify(recebN), true); chk(); }
+    if(nObj){ Object.keys(objN).forEach(k => { if(casa(objN[k] || {})) aplica(objN[k]); }); await storageSet('objetosRecebidos', JSON.stringify(objN), true); chk(); }
+    // regras de destino
+    let mudouDest = false;
+    if(kind === 'cliente' && destN[de]){
+      const antigo = destN[de]; const atual = destN[para] || {};
+      destN[para] = { ...antigo, ...atual, setores: { ...(antigo.setores || {}), ...(atual.setores || {}) } };
+      if(!destN[para].padrao && antigo.padrao) destN[para].padrao = antigo.padrao;
+      delete destN[de]; mudouDest = true;
+    }else if(kind === 'setor' && destN[op.cliente] && destN[op.cliente].setores && (de in destN[op.cliente].setores)){
+      const st = destN[op.cliente].setores;
+      if(!(para in st)) st[para] = st[de];
+      delete st[de]; mudouDest = true;
+    }
+    if(mudouDest) await storageSet('destino_regras', JSON.stringify(destN), true); chk();
+  }
+  // 3) estado em memória + tela
+  historico = historicoN; recebimentos = recebN; objetosRecebidos = objN; destinoRegras = destN;
+  const selCli = document.getElementById('f-cliente').value;
+  const selSet = document.getElementById('f-setor').value;
+  const selRCli = document.getElementById('f-receb-cliente').value;
+  const selRSet = document.getElementById('f-receb-setor').value;
+  const selTipo = document.getElementById('f-tipo-grd').value;
+  if(kind !== 'tipoGrd') itens.forEach(it => { if(casa(it)) aplica(it); });
+  renderClienteSelect(); renderClienteSelectRecebimento(); renderSelectTiposGrd();
+  if(kind === 'cliente'){
+    document.getElementById('f-cliente').value = selCli === de ? para : selCli;
+    document.getElementById('f-receb-cliente').value = selRCli === de ? para : selRCli;
+  }else{
+    document.getElementById('f-cliente').value = selCli;
+    document.getElementById('f-receb-cliente').value = selRCli;
+  }
+  renderSetorSelect(); renderSetorSelectRecebimento();
+  if(kind === 'setor'){
+    if(selCli === op.cliente && selSet === de) document.getElementById('f-setor').value = para; else document.getElementById('f-setor').value = selSet;
+    if(selRCli === op.cliente && selRSet === de) document.getElementById('f-receb-setor').value = para; else document.getElementById('f-receb-setor').value = selRSet;
+  }else{
+    document.getElementById('f-setor').value = selSet;
+    document.getElementById('f-receb-setor').value = selRSet;
+  }
+  if(kind === 'tipoGrd') document.getElementById('f-tipo-grd').value = selTipo === de ? para : selTipo;
+  else document.getElementById('f-tipo-grd').value = selTipo;
+  ['renderHistorico','renderRecebimentos','renderTabela','renderDashboard'].forEach(fn => { try{ if(typeof window[fn] === 'function') window[fn](); }catch(e){ console.warn(fn, e); } });
+  try{ await salvarSessao(); }catch(e){}
+  chk();
+  if(erroSync){
+    alert('⚠ ATENÇÃO: a alteração foi salva SÓ NESTE APARELHO e pode não ter chegado ao servidor.\n\nMotivo: ' + erroSync + '\n\nConfira a internet e repita a edição.');
+    return false;
+  }
+  return true;
+}
+async function editarClienteCadastro(antigo){
+  const entrada = prompt('Corrigir o nome do cliente:', antigo);
+  if(entrada === null) return;
+  const novo = normNomeEdicao(entrada).toUpperCase();
+  if(!novo || novo === antigo) return;
+  await carregarCadastro();
+  const outro = Object.keys(cadastro).find(c => c !== antigo && c.toUpperCase() === novo);
+  if(outro && !confirm(`Já existe o cliente "${outro}". Juntar "${antigo}" nele (setores e lançamentos passam para "${outro}")?`)) return;
+  const ok = await executarRenomeacao({ kind: 'cliente', de: antigo, para: outro || novo });
+  if(ok) mostrarStatus('Cliente atualizado em todo o sistema.', 'ok');
+  abrirModalCadastro();
+}
+async function editarSetorCadastro(cliente, antigo){
+  const entrada = prompt('Corrigir o nome do setor / delegacia:', antigo);
+  if(entrada === null) return;
+  const novo = normNomeEdicao(entrada);
+  if(!novo || novo === antigo) return;
+  await carregarCadastro();
+  const outro = (cadastro[cliente] || []).find(x => x !== antigo && x.toUpperCase() === novo.toUpperCase());
+  if(outro && !confirm(`Já existe o setor "${outro}" nesse cliente. Juntar "${antigo}" nele?`)) return;
+  const ok = await executarRenomeacao({ kind: 'setor', cliente, de: antigo, para: outro || novo });
+  if(ok) mostrarStatus('Setor atualizado em todo o sistema.', 'ok');
+  abrirModalCadastro();
+}
+async function editarTipoGrdCadastro(antigo){
+  const entrada = prompt('Corrigir o tipo da GRD:', antigo);
+  if(entrada === null) return;
+  const novo = normNomeEdicao(entrada).toUpperCase();
+  if(!novo || novo === antigo) return;
+  const outro = tiposGrd.find(t => t !== antigo && t.toUpperCase() === novo);
+  if(outro && !confirm(`Já existe o tipo "${outro}". Juntar "${antigo}" nele?`)) return;
+  const ok = await executarRenomeacao({ kind: 'tipoGrd', de: antigo, para: outro || novo });
+  if(ok) mostrarStatus('Tipo da GRD atualizado em todo o sistema.', 'ok');
+  abrirModalTiposGrd();
+}
+
 /* ================= MODAL GENÉRICO ================= */
 function abrirModal(html){
   document.getElementById('modal-box').innerHTML = html;
@@ -2031,13 +2191,13 @@ async function abrirModalCadastro(foco){
     const clienteEscapadoJs = escapeHtml(cliente).replace(/'/g,"\\'");
     const setoresHtml = (cadastro[cliente] || []).map(s => {
       const setorEscapadoJs = escapeHtml(s).replace(/'/g,"\\'");
-      return `<span class="chip">${escapeHtml(s)} <button onclick="removerSetorCadastro('${clienteEscapadoJs}','${setorEscapadoJs}')">×</button></span>`;
+      return `<span class="chip">${escapeHtml(s)} <button title="Editar" onclick="editarSetorCadastro('${clienteEscapadoJs}','${setorEscapadoJs}')">✏️</button><button onclick="removerSetorCadastro('${clienteEscapadoJs}','${setorEscapadoJs}')">×</button></span>`;
     }).join('') || '<span class="hint">Nenhum setor cadastrado ainda.</span>';
     return `
       <div class="cadastro-cliente-item">
         <div class="cadastro-cliente-head">
           <span>${escapeHtml(cliente)}</span>
-          <button class="btn danger mini" onclick="removerClienteCadastro('${clienteEscapadoJs}')">Excluir cliente</button>
+          <span><button class="btn secondary mini" onclick="editarClienteCadastro('${clienteEscapadoJs}')">✏️ Editar</button> <button class="btn danger mini" onclick="removerClienteCadastro('${clienteEscapadoJs}')">Excluir cliente</button></span>
         </div>
         <div class="cadastro-setores">${setoresHtml}</div>
         <div class="add-inline">
@@ -2358,7 +2518,7 @@ async function abrirModalTiposGrd(){
   renderSelectTiposGrd();
   const listaHtml = tiposGrd.map(t => {
     const escapadoJs = escapeHtml(t).replace(/'/g,"\\'");
-    return `<span class="chip">${escapeHtml(t)} <button onclick="removerTipoGrdCadastro('${escapadoJs}')">×</button></span>`;
+    return `<span class="chip">${escapeHtml(t)} <button title="Editar" onclick="editarTipoGrdCadastro('${escapadoJs}')">✏️</button><button onclick="removerTipoGrdCadastro('${escapadoJs}')">×</button></span>`;
   }).join('') || '<span class="hint">Nenhum tipo cadastrado ainda.</span>';
 
   const html = `
