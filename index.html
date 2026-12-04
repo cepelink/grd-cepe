@@ -544,10 +544,11 @@
         <label for="f-receb-destino">Destino das caixas</label>
         <select id="f-receb-destino" onchange="renderTabelaRecebimentoItens()">
           <option value="Produção">Produção</option>
+          <option value="Documentos históricos">Documentos históricos</option>
           <option value="Envio direto">Envio direto</option>
           <option value="A definir">A definir</option>
         </select>
-        <div class="hint">Objetos com destino "Produção" vão sozinhos para o app de produção assim que você registrar. Dá para mudar objeto por objeto na tabela acima.</div>
+        <div class="hint">Objetos com destino "Produção" vão sozinhos para o app de produção assim que você registrar. Os de "Documentos históricos" também vão, mas direto para a Captura, e só os operadores de tratamento de imagem enxergam. Dá para mudar objeto por objeto na tabela acima.</div>
       </div>
     </div>
     <div class="grid grid-4" style="margin-top:12px;">
@@ -1156,8 +1157,9 @@ let intervaloCaixaTipoAtual = '';
 let dividirCaixaTipoAtual = '';
 let objetosRecebidos = {};
 let contadoresObjetoInterno = {};
-/* ================= DESTINO DAS CAIXAS (Produção x Envio direto) + situação na produção ================= */
-const DESTINOS = ['Produção', 'Envio direto', 'A definir'];
+/* ================= DESTINO DAS CAIXAS (Produção x Documentos históricos x Envio direto) + situação na produção ================= */
+const DEST_HIST = 'Documentos históricos'; // vai para o app de produção direto na Captura (equipe de tratamento de imagem)
+const DESTINOS = ['Produção', DEST_HIST, 'Envio direto', 'A definir'];
 let destinoRegras = {};      // { cliente: { padrao: 'Produção', setores: { setor: 'Envio direto' } } }
 async function carregarDestinoRegras(){
   const raw = await storageGet('destino_regras', true);
@@ -1186,11 +1188,11 @@ function definirDestinoItemRecebimento(idx, valor){
   if(itensRecebimentoAtual[idx]) itensRecebimentoAtual[idx].destino = valor;
 }
 function resumoDestinoRecebimento(r){
-  const cont = {'Produção':0, 'Envio direto':0, 'A definir':0};
+  const cont = {'Produção':0, [DEST_HIST]:0, 'Envio direto':0, 'A definir':0};
   (r.objetos || []).forEach(it => {
     cont[DESTINOS.includes(it.destino) ? it.destino : 'A definir']++;
   });
-  return `<br><span class="hint" style="margin:0;">Produção: ${cont['Produção']} · Envio direto: ${cont['Envio direto']} · A definir: ${cont['A definir']}</span>`;
+  return `<br><span class="hint" style="margin:0;">Produção: ${cont['Produção']} · Doc. históricos: ${cont[DEST_HIST]} · Envio direto: ${cont['Envio direto']} · A definir: ${cont['A definir']}</span>`;
 }
 async function abrirModalDestinoRecebimento(id){
   await carregarRecebimentos();
@@ -1206,7 +1208,7 @@ async function abrirModalDestinoRecebimento(id){
   }).join('');
   abrirModal(`
     <h3>Destino das caixas</h3>
-    <div class="hint">${escapeHtml(r.cliente)} · ${escapeHtml(r.setor)} — escolha quais objetos vão para a produção e quais seguem direto ao cliente. Os de "Produção" chegam sozinhos ao app de produção.</div>
+    <div class="hint">${escapeHtml(r.cliente)} · ${escapeHtml(r.setor)} — escolha quais objetos vão para a produção, quais vão como documentos históricos (direto para a Captura, equipe de tratamento de imagem) e quais seguem direto ao cliente. Os de "Produção" e "Documentos históricos" chegam sozinhos ao app de produção.</div>
     <table class="itens" style="margin-top:10px;">
       <thead><tr><th>Objeto</th><th>Tipo</th><th>Destino</th></tr></thead>
       <tbody>${linhas}</tbody>
